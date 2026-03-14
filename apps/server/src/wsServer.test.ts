@@ -6,7 +6,7 @@ import path from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, Exit, Layer, PlatformError, PubSub, Scope, Stream } from "effect";
 import { describe, expect, it, afterEach, vi } from "vitest";
-import { createServer } from "./wsServer";
+import { createServer, isAllowedOrigin } from "./wsServer";
 import WebSocket from "ws";
 import { ServerConfig, type ServerConfigShape } from "./config";
 import { makeServerProviderLayer, makeServerRuntimeServicesLayer } from "./serverLayers";
@@ -1811,5 +1811,137 @@ describe("WebSocket Server", () => {
 
     const [authorizedWs] = await connectAndAwaitWelcome(port, "secret-token");
     connections.push(authorizedWs);
+  });
+
+  describe("Origin validation (CSWSH protection)", () => {
+    it("allows connection with no Origin header (non-browser client)", async () => {
+      server = await createTestServer({ cwd: "/test" });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+      // connectWs uses the ws package which does not send an Origin header by default
+      const [ws] = await connectAndAwaitWelcome(port);
+      connections.push(ws);
+    });
+
+    it("allows connection from a localhost Origin", async () => {
+      server = await createTestServer({ cwd: "/test" });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const client = new WebSocket(`ws://127.0.0.1:${port}/`, {
+          headers: { Origin: `http://localhost:${port}` },
+        });
+        client.once("open", () => resolve(client));
+        client.once("error", () => reject(new Error("WebSocket connection failed")));
+      });
+      connections.push(ws);
+      ws.close();
+    });
+
+    it("rejects connection from a foreign Origin (CSWSH attack)", async () => {
+      server = await createTestServer({ cwd: "/test" });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const client = new WebSocket(`ws://127.0.0.1:${port}/`, {
+            headers: { Origin: "https://evil.com" },
+          });
+          client.once("open", () => {
+            client.close();
+            reject(new Error("Expected connection to be rejected"));
+          });
+          client.once("error", () => resolve());
+          client.once("unexpected-response", (_req, res) => {
+            expect(res.statusCode).toBe(403);
+            resolve();
+          });
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    it("allows connection from the server's own host:port (remote/LAN deployment)", async () => {
+      server = await createTestServer({ cwd: "/test" });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+      // Simulates a browser tab served from this server on a non-loopback address.
+      // The Host header will be 127.0.0.1:<port> and Origin matches it.
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const client = new WebSocket(`ws://127.0.0.1:${port}/`, {
+          headers: { Origin: `http://127.0.0.1:${port}` },
+        });
+        client.once("open", () => resolve(client));
+        client.once("error", () => reject(new Error("WebSocket connection failed")));
+      });
+      connections.push(ws);
+      ws.close();
+    });
+
+    it("allows connection from the devUrl Origin in dev mode", async () => {
+      const devUrl = "http://localhost:5173";
+      server = await createTestServer({ cwd: "/test", devUrl });
+      const addr = server.address();
+      const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+      const ws = await new Promise<WebSocket>((resolve, reject) => {
+        const client = new WebSocket(`ws://127.0.0.1:${port}/`, {
+          headers: { Origin: devUrl },
+        });
+        client.once("open", () => resolve(client));
+        client.once("error", () => reject(new Error("WebSocket connection failed")));
+      });
+      connections.push(ws);
+      ws.close();
+    });
+  });
+
+  describe("isAllowedOrigin (unit)", () => {
+    it("rejects a foreign origin", () => {
+      expect(isAllowedOrigin("https://evil.com", "localhost:3773")).toBe(false);
+    });
+
+    it("allows localhost", () => {
+      expect(isAllowedOrigin("http://localhost:3773", "localhost:3773")).toBe(true);
+    });
+
+    it("allows 127.0.0.1", () => {
+      expect(isAllowedOrigin("http://127.0.0.1:3773", "127.0.0.1:3773")).toBe(true);
+    });
+
+    it("allows [::1]", () => {
+      expect(isAllowedOrigin("http://[::1]:3773", "[::1]:3773")).toBe(true);
+    });
+
+    it("allows same-origin via numeric IP Host header (LAN deployment)", () => {
+      expect(isAllowedOrigin("http://192.168.1.42:3773", "192.168.1.42:3773")).toBe(true);
+    });
+
+    it("rejects cross-origin even when ports match", () => {
+      expect(isAllowedOrigin("http://evil.com:3773", "192.168.1.42:3773")).toBe(false);
+    });
+
+    it("allows devUrl origin", () => {
+      const devUrl = new URL("http://localhost:5173");
+      expect(isAllowedOrigin("http://localhost:5173", "localhost:3773", devUrl)).toBe(true);
+    });
+
+    it("rejects a malformed origin string", () => {
+      expect(isAllowedOrigin("not-a-url", "localhost:3773")).toBe(false);
+    });
+
+    it("allows absent requestHost for loopback origins", () => {
+      expect(isAllowedOrigin("http://localhost:3773", undefined)).toBe(true);
+    });
+
+    it("rejects a DNS-rebinding attack (domain Host header, even when Origin matches)", () => {
+      // An attacker serves JS from evil.example:3773, then rebinds DNS to 127.0.0.1.
+      // Origin and Host both say evil.example:3773, but the Host is a domain name
+      // so we must not trust the same-origin check.
+      expect(isAllowedOrigin("http://evil.example:3773", "evil.example:3773")).toBe(false);
+    });
   });
 });

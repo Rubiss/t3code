@@ -111,14 +111,93 @@ const isServerNotRunningError = (error: Error): boolean => {
 };
 
 function rejectUpgrade(socket: Duplex, statusCode: number, message: string): void {
+  const statusText =
+    statusCode === 401 ? "Unauthorized" : statusCode === 403 ? "Forbidden" : "Bad Request";
   socket.end(
-    `HTTP/1.1 ${statusCode} ${statusCode === 401 ? "Unauthorized" : "Bad Request"}\r\n` +
+    `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
       "Connection: close\r\n" +
       "Content-Type: text/plain\r\n" +
       `Content-Length: ${Buffer.byteLength(message)}\r\n` +
       "\r\n" +
       message,
   );
+}
+
+/** Returns true when `hostname` is a numeric IP address (IPv4 or IPv6). */
+function isIpAddress(hostname: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return true; // IPv4
+  if (hostname === "[::1]") return true; // loopback IPv6 (already covered above, but kept for clarity)
+  if (hostname.startsWith("[") && hostname.endsWith("]")) return true; // bracketed IPv6
+  return false;
+}
+
+/**
+ * Returns true if the WebSocket `Origin` header is trusted.
+ *
+ * The check defends against Cross-Site WebSocket Hijacking (CSWSH): a
+ * malicious page on any origin can call `new WebSocket("ws://localhost:3773")`
+ * from the victim's browser.  Browsers always inject the real `Origin` and
+ * cannot forge the `Host` header, so comparing the two is safe for numeric IPs.
+ *
+ * Allowlist:
+ *   1. Loopback origins  (`localhost`, `127.0.0.1`, `[::1]`) – always trusted.
+ *   2. The Vite dev-server origin – trusted when `devUrl` is configured.
+ *   3. Same-origin via numeric-IP `Host` header – `Origin` host:port matches
+ *      the HTTP `Host` header AND the `Host` hostname is a numeric IP address.
+ *      Numeric IPs cannot be DNS-rebind-attacked (unlike domain names), so this
+ *      safely covers LAN and Tailscale deployments without hardcoding config.
+ *      Example: user accesses the server at `http://192.168.1.42:3773`.
+ *
+ * DNS-rebinding note: the same-origin check is intentionally restricted to
+ * numeric-IP `Host` headers.  A domain name in `Host` (e.g. `evil.example`)
+ * could have been rebind-attacked to point at this server, so we do not trust
+ * it even when `Origin` matches.  Use `--auth-token` for hostname-based remote
+ * access (see REMOTE.md).
+ *
+ * Callers should allow absent `Origin` (non-browser programmatic clients such
+ * as CLI tools and test harnesses do not send one).
+ */
+export function isAllowedOrigin(
+  origin: string,
+  requestHost: string | undefined,
+  devUrl?: URL,
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  const hostname = parsed.hostname;
+
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]") {
+    return true;
+  }
+
+  if (devUrl && parsed.origin === devUrl.origin) {
+    return true;
+  }
+
+  // Same-origin check: only trust when the Host header is a numeric IP.
+  // Domain names are DNS-rebindable; numeric IPs are not.
+  if (requestHost) {
+    try {
+      const hostParsed = new URL(`http://${requestHost}`);
+      const hostHostname = hostParsed.hostname;
+      if (isIpAddress(hostHostname)) {
+        const originPort = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+        const hostPort = hostParsed.port || "80";
+        if (hostname === hostHostname && originPort === hostPort) {
+          return true;
+        }
+      }
+    } catch {
+      // Malformed Host header — skip this check
+    }
+  }
+
+  return false;
 }
 
 function websocketRawToString(raw: unknown): string | null {
@@ -931,6 +1010,15 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
 
   httpServer.on("upgrade", (request, socket, head) => {
     socket.on("error", () => {}); // Prevent unhandled `EPIPE`/`ECONNRESET` from crashing the process if the client disconnects mid-handshake
+
+    // Block Cross-Site WebSocket Hijacking (CSWSH). Absent Origin is allowed
+    // for non-browser clients (CLI tools, programmatic access). When present,
+    // the Origin must match a trusted source.
+    const origin = request.headers.origin;
+    if (origin !== undefined && !isAllowedOrigin(origin, request.headers.host, devUrl)) {
+      rejectUpgrade(socket, 403, "Forbidden: cross-origin WebSocket connection rejected");
+      return;
+    }
 
     if (authToken) {
       let providedToken: string | null = null;
